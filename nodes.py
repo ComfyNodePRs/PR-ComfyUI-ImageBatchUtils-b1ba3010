@@ -8,6 +8,24 @@ No external dependencies beyond ComfyUI core.
 import torch
 
 
+def _flatten_to_list(tensors):
+    """Flatten a mixed input (list of tensors or single batch tensor) into
+    a flat list of [1, H, W, C] (image) or [1, H, W] (mask) items.
+
+    Each item keeps its ORIGINAL spatial size — no padding or resizing.
+    """
+    if isinstance(tensors, (list, tuple)):
+        # Already a list — expand any multi-item tensors inside
+        items = []
+        for t in tensors:
+            for i in range(t.shape[0]):
+                items.append(t[i:i+1])
+        return items
+    else:
+        # Single batch tensor — split into individual items
+        return [tensors[i:i+1] for i in range(tensors.shape[0])]
+
+
 class ImageBatchUnpack:
     """
     Unpack an image batch into individual images.
@@ -17,8 +35,14 @@ class ImageBatchUnpack:
     in a batch independently through downstream nodes.
 
     If the batch has fewer images than the max output slots,
-    the extra outputs will be None / empty tensors.
+    the extra outputs will be empty tensors.
+
+    Supports INPUT_IS_LIST: when fed from a node with OUTPUT_IS_LIST=True
+    (e.g. SEGSPreview), each list item is extracted directly — no
+    concatenation or padding, so each image keeps its original size.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -28,8 +52,8 @@ class ImageBatchUnpack:
             }
         }
 
-    RETURN_TYPES = ["IMAGE"] * 16
-    OUTPUT_IS_LIST = [False] * 16
+    RETURN_TYPES = ["IMAGE"] * 4
+    OUTPUT_IS_LIST = [False] * 4
     FUNCTION = "unpack"
     CATEGORY = "image/batch"
     OUTPUT_NODE = False
@@ -37,19 +61,19 @@ class ImageBatchUnpack:
     @staticmethod
     def unpack(images, **kwargs):
         """
-        Split a batch of images [B, H, W, C] into individual [1, H, W, C] tensors.
-        Extra slots are filled with zero tensors of the same spatial size.
+        Split images into individual [1, H, W, C] tensors.
+        Each output keeps its original spatial size.
+        Extra slots (beyond available images) are filled with 1x1 placeholders.
         """
-        batch_size = images.shape[0]
+        items = _flatten_to_list(images)
         results = []
 
-        for i in range(16):
-            if i < batch_size:
-                # Keep as [1, H, W, C] to stay as a valid IMAGE
-                results.append(images[i:i+1])
+        for i in range(4):
+            if i < len(items):
+                results.append(items[i])
             else:
-                # Fill remaining slots with empty [1, H, W, C]
-                results.append(torch.zeros(1, *images.shape[1:], dtype=images.dtype))
+                # Tiny placeholder — avoids passing huge zero-padded tensors
+                results.append(torch.zeros(1, 1, 1, 3, dtype=torch.float32))
 
         return tuple(results)
 
@@ -58,12 +82,15 @@ class ImageBatchUnpackDynamic:
     """
     Unpack an image batch into a list of individual images.
 
-    Unlike ImageBatchUnpack (which has 16 fixed output slots),
+    Unlike ImageBatchUnpack (which has 4 fixed output slots),
     this node outputs a LIST of images, so it works with any
     batch size without wasted slots.
 
     Output: LIST[IMAGE] where each item is [1, H, W, C].
+    Each image keeps its original spatial size.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -82,10 +109,11 @@ class ImageBatchUnpackDynamic:
     @staticmethod
     def unpack(images, **kwargs):
         """
-        Split a batch of images [B, H, W, C] into B individual [1, H, W, C] tensors.
+        Split images into a list of individual [1, H, W, C] tensors.
+        Each image keeps its original spatial size.
         """
-        result = [images[i:i+1] for i in range(images.shape[0])]
-        return (result,)
+        items = _flatten_to_list(images)
+        return (items,)
 
 
 class ImageBatchCount:
@@ -93,7 +121,10 @@ class ImageBatchCount:
     Return the number of images in a batch.
 
     Useful for conditional logic or debugging workflows.
+    Supports INPUT_IS_LIST for compatibility with list-output nodes.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -110,6 +141,10 @@ class ImageBatchCount:
 
     @staticmethod
     def count(images, **kwargs):
+        # INPUT_IS_LIST: images is a list of tensors
+        if isinstance(images, (list, tuple)):
+            total = sum(t.shape[0] for t in images) if len(images) > 0 else 0
+            return (total,)
         return (images.shape[0],)
 
 
@@ -118,8 +153,11 @@ class ImageBatchSlice:
     Slice an image batch by index range.
 
     Takes start (inclusive) and end (exclusive) indices and returns
-    the corresponding sub-batch. Supports negative indexing.
+    the corresponding images as a list. Supports negative indexing.
+    Each image keeps its original spatial size.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -132,19 +170,25 @@ class ImageBatchSlice:
         }
 
     RETURN_TYPES = ("IMAGE",)
+    OUTPUT_IS_LIST = (True,)
     FUNCTION = "slice_batch"
     CATEGORY = "image/batch"
     OUTPUT_NODE = False
 
     @staticmethod
     def slice_batch(images, start, end, **kwargs):
-        batch_size = images.shape[0]
+        """
+        Return images[start:end] as a list of [1, H, W, C] tensors.
+        Each image keeps its original spatial size.
+        """
+        items = _flatten_to_list(images)
+        n = len(items)
         # Clamp to valid range
-        s = max(start, 0) if start >= 0 else max(batch_size + start, 0)
-        e = min(end, batch_size) if end >= 0 else min(batch_size + end, batch_size)
-        s = min(s, batch_size)
+        s = max(start, 0) if start >= 0 else max(n + start, 0)
+        e = min(end, n) if end >= 0 else min(n + end, n)
+        s = min(s, n)
         e = max(e, s)
-        return (images[s:e],)
+        return (items[s:e],)
 
 
 class ImageBatchPick:
@@ -152,7 +196,10 @@ class ImageBatchPick:
     Pick a single image from a batch by index.
 
     Supports negative indexing (e.g., -1 for the last image).
+    The picked image keeps its original spatial size.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -170,19 +217,29 @@ class ImageBatchPick:
 
     @staticmethod
     def pick(images, index, **kwargs):
-        batch_size = images.shape[0]
+        """
+        Return a single [1, H, W, C] tensor at the given index.
+        The image keeps its original spatial size.
+        """
+        items = _flatten_to_list(images)
+        n = len(items)
+        if n == 0:
+            return (torch.zeros(1, 1, 1, 3, dtype=torch.float32),)
         if index < 0:
-            index = batch_size + index
-        index = max(0, min(index, batch_size - 1))
-        return (images[index:index+1],)
+            index = n + index
+        index = max(0, min(index, n - 1))
+        return (items[index],)
 
 
 class MaskBatchUnpackDynamic:
     """
     Unpack a mask batch into a list of individual masks.
 
-    Input:  MASK [B, H, W] → Output: LIST[MASK] of [1, H, W] items.
+    Input:  MASK [B, H, W] → Output: LIST of [1, H, W] items.
+    Each mask keeps its original spatial size.
     """
+
+    INPUT_IS_LIST = True
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -200,8 +257,19 @@ class MaskBatchUnpackDynamic:
 
     @staticmethod
     def unpack(masks, **kwargs):
-        result = [masks[i:i+1] for i in range(masks.shape[0])]
-        return (result,)
+        """
+        Split masks into a list of individual [1, H, W] tensors.
+        Each mask keeps its original spatial size.
+        """
+        # Same flatten logic but for 3-D masks
+        if isinstance(masks, (list, tuple)):
+            items = []
+            for t in masks:
+                for i in range(t.shape[0]):
+                    items.append(t[i:i+1])
+        else:
+            items = [masks[i:i+1] for i in range(masks.shape[0])]
+        return (items,)
 
 
 # ── Registration ──────────────────────────────────────────────────────────
@@ -216,7 +284,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "ImageBatchUnpack": "🧩 Image Batch Unpack (16-slot)",
+    "ImageBatchUnpack": "🧩 Image Batch Unpack (4-slot)",
     "ImageBatchUnpackDynamic": "🧩 Image Batch Unpack (List)",
     "ImageBatchCount": "🔢 Image Batch Count",
     "ImageBatchSlice": "✂️ Image Batch Slice",
